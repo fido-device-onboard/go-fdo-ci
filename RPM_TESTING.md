@@ -20,6 +20,8 @@ Three environment variables control where RPMs come from:
 
 Clones the source repositories and builds RPMs with `make rpm`. If the
 currently checked-out commit is already installed, the build is skipped.
+With the shared-guest model (see *Shared Guest Model and Scenario Isolation*
+below) this is the normal case for every scenario after the first.
 
 ```bash
 # Default — both client and server built from source
@@ -122,6 +124,85 @@ BREW_SERVER_RPMS_URL=https://brewhost/packages/go-fdo-server/1.0.1/2.el10 \
   CLIENT_INSTALLATION_SOURCE=copr \
   test/rpm/test-onboarding.sh
 ```
+
+## Shared Guest Model and Scenario Isolation
+
+All four RPM scenarios (`onboarding`, `onboarding-defaults`,
+`onboarding-https`, `onboarding-deferred-rendezvous`) run sequentially in
+ONE guest. Packages stay installed for the whole run — uninstall/reinstall
+is not used as a reset, because RPM erase only removes package-owned files
+(`%files`) and never touches runtime state.
+
+Scenario isolation is provided by two mechanisms in `test/rpm/utils.sh`:
+
+- **`reset_runtime_state()`** — deterministic, glob-based removal of all
+  runtime state (`/var/lib/go-fdo-server*`, `/var/cache/go-fdo-server*`,
+  `/run/go-fdo-server*`, and the unit drop-in dirs under
+  `/run/systemd/system`). Globs (not a fixed list) mean new runtime state
+  following the `go-fdo-server*` naming convention is caught automatically.
+  `/etc/pki/go-fdo-server` (the directory and its contents) is deliberately
+  not touched: those certificates are shared guest infrastructure — nothing
+  creates them at install time; the `onboarding-defaults` scenario generates
+  them through the RPM helper script, which is idempotent (existing complete
+  key/cert pairs are kept). A pair with one file missing (a run dying
+  mid-generation) does not survive: the `onboarding-defaults` setup runs the
+  helper before any service starts, and the helper removes the remaining
+  file and generates a fresh pair. The helper only checks that both files
+  exist, so a truncated file is not detected and has to be removed
+  manually. No other scenario reads `/etc/pki/go-fdo-server`.
+- **`assert_clean_state()`** — a read-only check (no removal) that runs at
+  the start of every scenario, so a broken cleanup in a previous scenario
+  fails loudly instead of silently contaminating the next one.
+
+Because the packages persist, the install steps of every scenario after the
+first are no-ops for all installation sources: `source` mode skips the
+rebuild when the installed commit matches (see the `source` section
+above), and the dnf-based sources (`distro`, `copr`, `compose`, Packit)
+find the packages already installed (Copr/compose still re-enable and
+remove their repositories each time, and Brew still fetches the build
+listing). As a consequence the install scriptlets (`%pre`, `%post`) run
+once per guest, not once per scenario.
+
+**Naming convention is a contract:** new runtime state must follow the
+`go-fdo-server*` prefix within the reset's directories. State outside the
+convention is invisible to the reset.
+
+**WARNING:** the reset removes everything matching the globs above. Run the
+suite only on a disposable test guest, never on a machine with a real FDO
+deployment.
+
+**Note:** the packages also stay installed after the suite finishes — the
+RPM scenarios no longer uninstall them. Previously they were uninstalled
+after every successful scenario whenever `PACKIT_COPR_RPMS` was unset,
+which covers local runs and this repository's tests-only Packit job; only
+the build-and-test Packit flow, where Packit pre-installs its own build,
+skipped the uninstall. Remove the packages manually (`sudo dnf remove
+'go-fdo-server*' go-fdo-client`) if you need a clean machine.
+
+## Expected RPM Identity (`EXPECTED_SERVER_NVRS`)
+
+`EXPECTED_SERVER_NVRS` holds the whitespace-separated
+`NAME-VERSION-RELEASE` of the server build under test (the four server
+subpackages share one NVR per build). When set, the installed server RPMs
+must match it exactly — a failed artifact install can no longer hide
+behind a stale distro package. When unset (local runs, Packit runs), the
+installed RPM report is print-only: no assertion is made, exactly as
+before this variable existed.
+
+The downstream dist-git `prepare` step derives the value from the scratch
+build in `/var/share/test-artifacts`:
+
+```bash
+EXPECTED_SERVER_NVRS="go-fdo-server-1.2.3-1.fc42 \
+go-fdo-server-manufacturer-1.2.3-1.fc42 \
+go-fdo-server-rendezvous-1.2.3-1.fc42 \
+go-fdo-server-owner-1.2.3-1.fc42" \
+  test/rpm/test-onboarding.sh
+```
+
+The client RPM is always logged, never asserted, in a server gating run:
+its version floats with the Copr/distro source and there is no expected
+value to compare against.
 
 ## CI (Packit) Variables
 
