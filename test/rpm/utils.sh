@@ -35,6 +35,41 @@ source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)/../ci/ut
 # file. This drop-in file should be placed in the directory defined by
 # the variable `systemd_${service}_drop_in_dir`.  Remember to run
 # `sudo systemctl daemon-reload` after writing the drop-in file.
+#
+# SHARED GUEST CONTRACT
+#
+# All four RPM scenarios (onboarding, onboarding-defaults,
+# onboarding-https, onboarding-deferred-rendezvous) run sequentially in
+# ONE guest. The packages stay installed for the whole run; scenario
+# isolation comes from reset_runtime_state() (glob-based removal of
+# runtime state) and assert_clean_state() (start-of-scenario
+# verification), NOT from uninstall/reinstall: RPM erase only removes
+# %files and never touches runtime state.
+#
+# New runtime state must follow the 'go-fdo-server*' naming convention
+# within the directories listed in go_fdo_runtime_state_globs (see
+# reset_runtime_state below). State outside the convention is invisible
+# to the reset and can silently contaminate the next scenario.
+#
+# WARNING: the reset removes EVERYTHING matching those globs. Run the
+# suite only on a disposable test guest, never on a machine with a
+# real FDO deployment — the globs match by name pattern, so they cannot
+# tell test state apart from the state of a real deployment.
+#
+# cleanup() runs with the EXIT trap already cleared: the trap must be
+# off before a normal exit, otherwise on_failure would run on success
+# too. A failing cleanup therefore still fails the scenario (non-zero
+# exit), but skips the reset in on_failure, so the guest can stay
+# dirty; the next scenario's assert_clean_state() then fails loudly
+# on the leftovers — accepted.
+#
+# EXPECTED_SERVER_NVRS (optional; whitespace-separated
+# NAME-VERSION-RELEASE of the build under test, derived by the
+# dist-git prepare from /var/share/test-artifacts) turns the installed
+# server RPM report into an identity assertion, so a failed artifact
+# install cannot hide behind a stale distro package. When unset
+# (local and Packit runs) the report is print-only: no assertion is
+# made, exactly as before this variable existed.
 
 installation_source="${INSTALLATION_SOURCE:-source}"
 client_installation_source="${CLIENT_INSTALLATION_SOURCE:-${installation_source}}"
@@ -47,7 +82,6 @@ server_copr_repo="${SERVER_COPR_REPO:-${copr_repo}}"
 configs_dir="${base_dir}/configs"
 directories+=("${configs_dir}")
 
-rpm_certs_dir="/etc/pki/go-fdo-server" # RPMs generate the default certs/keys
 rpm_server_group="go-fdo-server"       # server Group ID created by RPM install
 
 rpm_manufacturer_user="go-fdo-server-manufacturer"
@@ -502,12 +536,6 @@ install_client() {
   log "  ⚙ $(rpm -q ${go_fdo_client_rpms})\n"
 }
 
-uninstall_client() {
-  # When running a test locally we remove the client package
-  # after a successful execution.
-  [ -v "PACKIT_COPR_RPMS" ] || sudo dnf remove -y ${go_fdo_client_rpms}
-}
-
 run_go_fdo_client() {
   # If the command times out, the return code is 124 (see: man timeout)
   # If the command finishes before the timeout, the return code comes from 'go-fdo-client'
@@ -551,14 +579,84 @@ install_server() {
       install_rpms_from "${server_installation_source}" "${go_fdo_server_rpms}"
     fi
   fi
-  # Make sure the RPMS are installed
-  installed_rpms=$(rpm -q --qf "%{nvr}.%{arch} " ${go_fdo_server_rpms})
-  log_info "Installed Go FDO Server RPMs:"
-  for i in ${installed_rpms}; do
-    log "  ⚙ $i\n" 2>&1
-  done | sort
+  # Hard presence check: a missing package must fail the install step
+  # shellcheck disable=SC2086  # word splitting intended
+  rpm -q ${go_fdo_server_rpms} >/dev/null
+
+  # Identity check against the build under test: print-only when
+  # EXPECTED_SERVER_NVRS is unset, an assertion when it is set (see
+  # the header comment for the contract).
+  verify_installed_server_rpms
+
+  # No runtime state reset here on purpose: the install scriptlets
+  # create no runtime state (they only run sysusers and systemd_post),
+  # and install_server is also used where systemd is not running — the
+  # GitHub installation matrix runs test-installation.sh in plain
+  # containers, where 'systemctl stop' fails. Isolation between
+  # scenarios comes from assert_clean_state and the reset in
+  # cleanup/on_failure.
 }
 
+# Verify the installed server RPMs are exactly the expected build, so a
+# failed artifact install cannot silently hide behind a stale distro
+# package. EXPECTED_SERVER_NVRS holds the whitespace-separated
+# NAME-VERSION-RELEASE of the build under test (set by the dist-git
+# prepare from /var/share/test-artifacts; the four server subpackages
+# share one NVR per build). When unset (local and Packit runs) the
+# check is print-only: no assertion is made, exactly as before this
+# variable existed.
+verify_installed_server_rpms() {
+  # All server packages are known to be installed here: the presence
+  # check in install_server runs first. '|| true' only keeps a failing
+  # rpm query from aborting the report under 'set -e'.
+  local installed reported nvr
+  # The report keeps the nvr.arch format the install step logged before
+  # this check existed; the comparison below deliberately ignores arch
+  # (the four subpackages share one NVR per build, arch varies by guest).
+  # shellcheck disable=SC2086  # word splitting intended
+  reported="$(rpm -q --qf '%{nvr}.%{arch}\n' ${go_fdo_server_rpms} 2>/dev/null | LC_ALL=C sort || true)"
+  # shellcheck disable=SC2086  # word splitting intended
+  installed="$(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE}\n' ${go_fdo_server_rpms} 2>/dev/null || true)"
+  installed="$(LC_ALL=C sort <<<"${installed}")"
+
+  log_info "Installed Go FDO Server RPMs:"
+  for nvr in ${reported}; do
+    log "  ⚙ ${nvr}\n"
+  done
+  # The client is deliberately absent from this check: it is not the
+  # component under test in a server gating run (its version floats
+  # with the Copr/distro source, so there is no expected value to
+  # assert against), and install_client already reports it. In the
+  # client repo gating the roles are reversed.
+
+  if [ -z "${EXPECTED_SERVER_NVRS:-}" ]; then
+    log_info "EXPECTED_SERVER_NVRS not set; identity check is print-only"
+    return 0
+  fi
+
+  local expected
+  # shellcheck disable=SC2086  # word splitting intended: one NVR per line
+  expected="$(printf '%s\n' ${EXPECTED_SERVER_NVRS} | LC_ALL=C sort)"
+  [ "${installed}" = "${expected}" ] || {
+    log "${RED}[ERROR]${NC} ❌ Installed server RPMs do not match the build under test\n"
+    log "  expected:\n"
+    for nvr in ${expected}; do
+      log "    ⚙ ${nvr}\n"
+    done
+    log "  installed:\n"
+    for nvr in ${installed}; do
+      log "    ⚙ ${nvr}\n"
+    done
+    return 1
+  }
+  log_info "Installed server RPMs match the expected build"
+}
+
+# Not called by the RPM scenarios (packages persist across the shared
+# guest, see the header comment). Kept for the bootc layer: it sources
+# this file and its cleanup calls uninstall_server — without this
+# definition it would silently fall back to the ci layer version, which
+# removes a source-built binary instead of the RPMs.
 uninstall_server() {
   [ -v "PACKIT_COPR_RPMS" ] || sudo dnf remove -y ${go_fdo_server_rpms}
 }
@@ -659,47 +757,110 @@ save_logs() {
   fi
 }
 
-cleanup_home_dirs() {
-  for server in rendezvous manufacturer owner; do
-    local homedir_var="rpm_${server}_home_dir"
-    sudo rm -vrf "${!homedir_var:?}"
+# All go-fdo-server runtime state locations, as glob patterns. This
+# list is the shared guest contract (see the header comment): new
+# runtime state must follow the 'go-fdo-server*' naming convention
+# within these directories, otherwise the reset below cannot see it.
+# /etc/pki/go-fdo-server (the directory and its contents) is
+# deliberately absent: those certificates are shared guest
+# infrastructure — nothing creates them at install time (the spec
+# scriptlets only run sysusers and systemd_post); the
+# onboarding-defaults scenario generates them through the RPM helper
+# script, and the helper is idempotent (existing complete key/cert
+# pairs are kept).
+go_fdo_drop_in_glob='/run/systemd/system/go-fdo-server*.service.d'
+go_fdo_runtime_state_globs=(
+  '/var/lib/go-fdo-server*'
+  '/var/cache/go-fdo-server*'
+  '/run/go-fdo-server*'
+  "${go_fdo_drop_in_glob}"
+)
+
+# Deterministic reset of all go-fdo-server runtime state between
+# scenarios. Replaces the uninstall/reinstall dance: RPM erase only
+# removes %files, never this state. Globs are used rather than a
+# fixed list, so that new state following the naming convention is
+# caught automatically.
+#
+# WARNING: removes EVERYTHING matching the globs above — only safe on
+# a disposable test guest, never on a machine with a real FDO
+# deployment.
+reset_runtime_state() {
+  # Stop any running services first: state must not change under a
+  # live service. 'systemctl stop' on an inactive unit is a no-op.
+  stop_services
+
+  # Drop-in dirs override the merged unit configuration systemd keeps
+  # in memory: after removing them a daemon-reload is required,
+  # otherwise the next 'systemctl start' would run with the previous
+  # scenario's ExecStart override. Remember whether any drop-in
+  # exists before the removal.
+  local need_reload=0 d glob
+  # In bash a glob with no match stays as a literal string (nullglob
+  # is off), so every glob loop in this file guards each result with
+  # [ -e ] || [ -L ] || continue: it skips the literal unexpanded glob
+  # and also catches dangling symlinks, which -e alone would miss.
+  # shellcheck disable=SC2086  # glob expansion intended
+  for d in ${go_fdo_drop_in_glob}; do
+    [ -e "${d}" ] || [ -L "${d}" ] || continue
+    need_reload=1
+    break
   done
+
+  # Null matches are expected (fresh guest, already-clean scenario)
+  # and skipped by the literal-glob guard. '-v' logs what was
+  # actually removed; '--' keeps a path that starts with '-' from
+  # becoming an rm option.
+  for glob in "${go_fdo_runtime_state_globs[@]}"; do
+    # shellcheck disable=SC2086  # glob expansion intended
+    for d in ${glob}; do
+      [ -e "${d}" ] || [ -L "${d}" ] || continue
+      sudo rm -rvf -- "${d}"
+    done
+  done
+
+  [ "${need_reload}" -eq 0 ] || sudo systemctl daemon-reload
+
+  # Drop the 'failed' marker a crashed scenario may have left behind;
+  # the start assert checks inactivity only. Harmless when nothing
+  # matches (the pattern is expanded by systemd, not by the shell).
+  sudo systemctl reset-failed 'go-fdo-server-*.service' 2>/dev/null || true
 }
 
-cleanup_databases() {
-  for server in rendezvous manufacturer owner; do
-    local dbdir_var="rpm_${server}_database_dir"
-    if [[ -v "${dbdir_var}" ]]; then
-      sudo rm -vf "${!dbdir_var:?}"/*
+# Verify the guest carries no go-fdo-server runtime state and no
+# active units. Read-only: it removes nothing, so a failure means the
+# previous scenario's cleanup (or the reset) did not do its job.
+# Called at the start of every scenario, before any setup.
+assert_clean_state() {
+  local problems="" glob d s
+  local leftovers=()
+  for glob in "${go_fdo_runtime_state_globs[@]}"; do
+    # shellcheck disable=SC2086  # glob expansion intended
+    for d in ${glob}; do
+      # Same literal-glob guard as in reset_runtime_state
+      [ -e "${d}" ] || [ -L "${d}" ] || continue
+      leftovers+=("${d}")
+    done
+  done
+  [ "${#leftovers[@]}" -eq 0 ] || problems+="  leftover runtime state: ${leftovers[*]}\n"
+
+  local active_units=""
+  # Iterate the services array (not a hardcoded list) so a service
+  # added to the suite is asserted automatically. A unit the suite
+  # does not know about remains reset-but-not-asserted — accepted,
+  # the same limitation stop_services has.
+  for s in "${services[@]}"; do
+    if systemctl is-active --quiet "go-fdo-server-${s}.service"; then
+      active_units+="go-fdo-server-${s}.service "
     fi
   done
-}
+  [ -z "${active_units}" ] || problems+="  units still active: ${active_units}\n"
 
-cleanup_drop_ins() {
-  local reload_systemd=0
-  for service in rendezvous manufacturer owner; do
-    local drop_in_dir_var="systemd_${service}_drop_in_dir"
-    if [[ -d "${!drop_in_dir_var}" ]]; then
-      reload_systemd=1
-      sudo rm -vf "${!drop_in_dir_var:?}"/*
-    fi
-  done
-  if [[ ${reload_systemd} -eq 1 ]]; then
-    sudo systemctl daemon-reload
-  fi
-}
-
-remove_files() {
-  log_info "Removing files from '${base_dir:?}'"
-  sudo rm -vrf "${base_dir:?}"/*
-  log_info "Removing files from '${rpm_certs_dir}'"
-  sudo rm -vf "${rpm_certs_dir:?}"/*
-  log_info "Removing systemd drop-in files"
-  cleanup_drop_ins
-  log_info "Removing database files"
-  cleanup_databases
-  log_info "Removing server home directories"
-  cleanup_home_dirs
+  [ -z "${problems}" ] || {
+    log "${RED}[ERROR]${NC} ❌ Guest is not clean at scenario start:\n${problems}"
+    return 1
+  }
+  log_info "Guest state clean: no leftover runtime state, units inactive"
 }
 
 # ---------------------------------------------------------------------------
@@ -886,12 +1047,20 @@ start_services() {
 
 on_failure() {
   trap - EXIT
-  # Collect AVC denials before save_logs, which submits all files under base_dir
-  collect_avcs
-  generate_audit2allow_report
-  report_avcs
-  save_logs
-  stop_services
+  # Diagnostics first; every step is guarded because the failure may
+  # have happened before any setup ran (for example the clean-state
+  # assert at scenario start).
+  collect_avcs || true
+  generate_audit2allow_report || true
+  report_avcs || true
+  if [ -d "${base_dir}" ]; then
+    save_logs || true
+  fi
+  # Leave the guest clean so one failing scenario does not cascade
+  # into the following ones through the start-of-scenario assert.
+  stop_services || true
+  unset_hostnames || true
+  reset_runtime_state || true
   test_fail
 }
 
@@ -902,9 +1071,11 @@ cleanup() {
   generate_audit2allow_report
   report_avcs
   [ ! -v "PACKIT_COPR_RPMS" ] || save_logs
-  stop_services
+  # Scenario isolation: packages stay installed for the whole guest;
+  # runtime state is reset deterministically instead of via
+  # uninstall/reinstall (RPM erase never touches runtime state).
+  # remove_files (from the ci layer) clears the per-scenario ${base_dir}.
   unset_hostnames
-  uninstall_server
-  uninstall_client
+  reset_runtime_state
   remove_files
 }
