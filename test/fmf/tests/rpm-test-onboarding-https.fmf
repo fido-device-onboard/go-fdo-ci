@@ -19,3 +19,15 @@ tag:
   - server
   - client
 
+# The gating guests show permissive go_fdo_server_t denials that stem
+# from the SELinux policy, not the build under test: test-copied files
+# in /run/go-fdo-server-* keep the var_run_t label, and the policy
+# does not allow name_connect to the unreserved rendezvous port.
+# Keep the avc report informational: gating pipelines inject a
+# default avc check only when the test defines no check of its own,
+# and this definition takes its place. Temporary until RHEL-252820
+# makes go_fdo_server_t enforcing and the policy allows the service
+# operations; flip result back to fail then.
+check:
+    - how: avc
+      result: info
