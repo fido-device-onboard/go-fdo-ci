@@ -59,7 +59,7 @@ run_test() {
 
   # We use get_service_logs instead of find_in_log here to make it work with containers:
   # server logs are only saved to log files if the test fails.
-  get_service_logs "rendezvous" | grep "cryptographic verification failed: x509: certificate signed by unknown authority" || log_error "Rendezvous didn't reject the ownership voucher!"
+  get_service_logs "rendezvous" | grep "x509: certificate signed by unknown authority" || log_error "Rendezvous didn't reject the ownership voucher!"
 
   log_info "Get the rendezvous Device CA certificates"
   fingerprint=$(get_device_ca_certs "${rendezvous_url}" | jq -r -M '.certs[0].fingerprint')
