@@ -203,6 +203,22 @@ EOF
 }
 
 generate_iso_from_bootc() {
+  local -a repo_args=()
+
+  # Use the client build's compose repos for the ISO installer packages.
+  # files/compose exists only when the compose installation path was used.
+  if [[ "${client_installation_source}" == "compose" &&
+        -n "${COMPOSE_BASE_URL:-}" && -d files/compose ]]; then
+    local repo_file repo_line
+    for repo_file in files/compose/*.repo; do
+      while IFS= read -r repo_line; do
+        if [[ "${repo_line}" == baseurl=* ]]; then
+          repo_args+=("--force-repo=${repo_line#baseurl=}")
+        fi
+      done < "${repo_file}"
+    done
+  fi
+
   rm -fr output
   mkdir -pv output
   sudo podman run \
@@ -217,6 +233,7 @@ generate_iso_from_bootc() {
     --type anaconda-iso \
     --rootfs xfs \
     --use-librepo=true \
+    "${repo_args[@]}" \
     "localhost/fdo-bootc:latest"
 }
 
